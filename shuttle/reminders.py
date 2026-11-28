@@ -11,12 +11,15 @@ minutes recomputed, as long as the bus is at least ``MIN_LEFT_S`` away;
 otherwise it is dropped. Fired reminders are forgotten.
 
 ``speakers`` is ``None`` for every speaker the admin allows (worked out when
-the reminder fires) or a list of entity ids picked from them.
+the reminder fires) or a list of speaker ids picked from them. Saved ids are
+switched to the hub's native ids (``sonos:...``) on load; older ``media_player.``
+ids are still accepted.
 """
 import datetime as dt
 import logging
 import secrets
 import threading
+import time
 
 from bdh_sdk.storage import app_state
 
@@ -30,9 +33,11 @@ MESSAGE = ("Heads up! The shuttle to {destination} reaches {stop} "
            "in about {minutes}. Time to put your boots on!")
 MAX_ACTIVE = 5
 MIN_LEFT_S = 60
+CONVERT_RETRY_S = 60
 
 _lock = threading.RLock()
 _recs = None
+_converted = {"done": False, "at": None}
 
 
 def enabled():
@@ -65,7 +70,37 @@ def _load():
         if changed:
             _state().set("reminders", loaded)
         _recs = loaded
+    if not _converted["done"]:
+        _convert_saved()
     return _recs
+
+
+def _convert_saved():
+    """Switch saved reminders' speaker ids to native ids, once.
+
+    When the hub can't be asked they are kept (they still play) and it is
+    tried again ``CONVERT_RETRY_S`` later."""
+    now = time.monotonic()
+    if _converted["at"] is not None and now - _converted["at"] < CONVERT_RETRY_S:
+        return
+    _converted["at"] = now
+    items = [r for r in _recs if r.get("speakers")]
+    if items:
+        try:
+            mapping = config.native_map(s for r in items for s in r["speakers"])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("shuttle: couldn't convert saved speaker ids, keeping them: %s", exc)
+            return
+        changed = 0
+        for r in items:
+            new = config.native(r["speakers"], mapping)
+            if new != r["speakers"]:
+                r["speakers"] = new
+                changed += 1
+        if changed:
+            _save()
+            log.info("shuttle: switched %d saved reminder(s) to native speaker ids", changed)
+    _converted["done"] = True
 
 
 def _save():
@@ -77,6 +112,7 @@ def reset_cache():
     global _recs
     with _lock:
         _recs = None
+        _converted.update(done=False, at=None)
 
 
 def _now(now):
@@ -110,7 +146,8 @@ def clean_speakers(value, allowed):
         return None
     if not isinstance(value, (list, tuple)) or not value:
         raise ValueError("Pick at least one speaker.")
-    picked = list(dict.fromkeys(value))
+    mapping = config.native_mapping(list(value) + list(allowed))
+    picked, allowed = config.native(value, mapping), config.native(allowed, mapping)
     if any(s not in allowed for s in picked):
         raise ValueError("That speaker isn't available for reminders.")
     return picked
@@ -120,7 +157,9 @@ def targets(r, allowed=None):
     """Speakers to announce ``r`` on: its own picks that are still allowed, or all allowed."""
     allowed = config.speakers() if allowed is None else allowed
     own = r.get("speakers")
-    return list(allowed) if own is None else [s for s in own if s in allowed]
+    mapping = config.native_mapping(list(allowed) + list(own or ()))
+    allowed = config.native(allowed, mapping)
+    return allowed if own is None else [s for s in config.native(own, mapping) if s in allowed]
 
 
 def pending():

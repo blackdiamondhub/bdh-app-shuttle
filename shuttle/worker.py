@@ -15,7 +15,6 @@ from . import config, reminders
 
 log = logging.getLogger(__name__)
 
-VOICE = "AvaNeural"  # same voice the announcements app uses
 ALERT_TTL = 300
 
 _wake = threading.Event()
@@ -67,7 +66,7 @@ def fire(r, minutes):
 def announce(text, targets):
     from bdh_sdk import speakers as sp
     try:
-        failed = sp.announce(text, targets, volume=config.volume(), chime=config.chime(), voice=VOICE)
+        failed = sp.announce(text, targets, volume=config.volume(), chime=config.chime(), voice=None)
         if failed:
             log.warning("shuttle reminder: these speakers failed: %s", ", ".join(failed))
     except Exception:
