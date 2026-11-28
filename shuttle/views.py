@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 
 from django.http import JsonResponse
 from django.shortcuts import render
@@ -41,15 +42,21 @@ def _reminder_list():
 
 
 def _speaker_choices():
-    """Allowed speakers as ``[[entity_id, label], ...]``, labels from the hub when it answers."""
+    """Allowed speakers as ``[[native id, label], ...]``, labels from the hub when it answers."""
     allowed = config.speakers()
     try:
         from bdh_sdk import speakers as sp
-        labels = dict(sp.list_speakers())
-    except Exception:  # noqa: BLE001 - HA or the broker unreachable: fall back to ids
+        listed = dict(sp.list_speakers())
+    except Exception:  # noqa: BLE001 - the broker unreachable: fall back to ids
         log.warning("listing speakers failed", exc_info=True)
-        labels = {}
-    return [[eid, labels.get(eid, eid.split(".", 1)[-1].replace("_", " ").title())] for eid in allowed]
+        listed = {}
+    mapping = config.native_mapping(list(allowed) + list(listed))
+    labels = {**listed, **{mapping.get(i, i): name for i, name in listed.items()}}
+    out = []
+    for eid in config.native(allowed, mapping):
+        fallback = re.split(r"[.:]", eid, maxsplit=1)[-1].replace("_", " ").title()
+        out.append([eid, labels.get(eid, fallback)])
+    return out
 
 
 @require_GET

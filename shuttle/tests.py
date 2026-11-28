@@ -548,6 +548,82 @@ class BrokerTests(Fresh, TestCase):
         self.assertTrue(self.broker.ops("state.set"))
 
 
+class NativeSpeakerIdTests(Fresh, TestCase):
+    """Phase 2: the hub's native speaker ids (``sonos:...``) alongside older ``media_player.`` ids."""
+
+    ROWS = [
+        {"id": "sonos:RINCON_DR", "legacy_id": DINING, "name": "Dining Room", "kind": "sonos",
+         "caps": {"audio": True, "duck": True, "text": False, "volume": True}, "online": True},
+        {"id": "sonos:RINCON_DK", "legacy_id": DECK, "name": "Deck", "kind": "sonos",
+         "caps": {"audio": True, "duck": True, "text": False, "volume": True}, "online": True},
+    ]
+    NDR, NDK = "sonos:RINCON_DR", "sonos:RINCON_DK"
+
+    def setUp(self):
+        from bdh_sdk.testing import FakeBroker
+
+        super().setUp()
+        self.broker = FakeBroker(grants=("settings.get", "state.*", "speakers.*", "events.subscribe"),
+                                 install=True, app_id="shuttle")
+        self.broker.start()
+        self.addCleanup(self.broker.stop)
+        self.broker.speakers = self.ROWS
+        self.broker.settings[("shuttle", "speakers")] = [DINING, DECK]
+
+    def save(self, speakers):
+        self.broker.state[("shuttle", "reminders")] = [
+            {"id": "a", "departure": local(2026, 12, 1, 18, 5).timestamp(), "lead_min": 10,
+             "speakers": speakers, "created": 0}]
+        reminders.reset_cache()
+
+    def test_saved_legacy_ids_switch_to_native_on_load(self):
+        self.save([DECK, self.NDK])
+        with at(local(2026, 12, 1, 16, 0)):
+            [r] = reminders.pending()
+        self.assertEqual(r["speakers"], [self.NDK])
+        self.assertEqual(self.broker.state[("shuttle", "reminders")][0]["speakers"], [self.NDK])
+
+    def test_hub_unreachable_keeps_saved_ids_and_retries(self):
+        from bdh_sdk.testing import FakeBroker
+
+        def down(payload):
+            raise FakeBroker.Error("forbidden", "no", 403)
+
+        self.save([DECK])
+        self.broker.on("speakers.devices", down)
+        with at(local(2026, 12, 1, 16, 0)), self.assertLogs("shuttle", "WARNING"):
+            [r] = reminders.pending()
+        self.assertEqual(r["speakers"], [DECK])
+        self.assertEqual(reminders.targets(r), [DECK])  # still plays, on the old id
+        self.broker.on("speakers.devices", lambda p: self.ROWS)
+        with at(local(2026, 12, 1, 16, 0)), patch("shuttle.reminders.time.monotonic", return_value=10 ** 9):
+            [r] = reminders.pending()
+        self.assertEqual(r["speakers"], [self.NDK])
+
+    def test_native_ids_offered_accepted_and_announced_with_house_voice(self):
+        listed = [(DINING, "Dining Room (Sonos)"), (DECK, "Deck (Sonos)")]
+        with patch("bdh_sdk.speakers.list_speakers", return_value=listed):
+            r = self.client.get(reverse("shuttle_speakers"))
+        self.assertEqual(r.json()["speakers"], [[self.NDR, "Dining Room (Sonos)"], [self.NDK, "Deck (Sonos)"]])
+        with at(local(2026, 12, 1, 16, 0)), patch.object(worker, "poke"):
+            for picked in ([self.NDK], [DECK]):  # either form; kept as the native id
+                resp = self.client.post(reverse("shuttle_reminders"), json.dumps(
+                    {"action": "add", "departure": "2026-12-01T18:05:00-07:00", "lead_min": 10,
+                     "speakers": picked}), content_type="application/json")
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(resp.json()["reminders"][0]["speakers"], [self.NDK])
+            bad = self.client.post(reverse("shuttle_reminders"), json.dumps(
+                {"action": "add", "departure": "2026-12-01T18:05:00-07:00", "lead_min": 10,
+                 "speakers": ["sonos:RINCON_GARAGE"]}), content_type="application/json")
+            self.assertEqual(bad.status_code, 400)
+        rec = reminders._load()[0]
+        self.assertEqual(reminders.targets({"speakers": None}), [self.NDR, self.NDK])
+        worker.announce("hi", reminders.targets(rec))
+        [sent] = self.broker.ops("speakers.announce")
+        self.assertEqual(sent["speakers"], [self.NDK])
+        self.assertIsNone(sent.get("voice"))
+
+
 class HomepageTests(Fresh, TestCase):
     def test_next_bus(self):
         with at(local(2026, 12, 1, 16, 37)):
