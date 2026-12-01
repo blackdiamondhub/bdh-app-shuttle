@@ -116,7 +116,7 @@ reminders; without a saved speaker selection, notification controls stay hidden.
 ## Assistant tools
 
 The hub's assistant (e.g. the voice app) can look up the shuttle through one read-only tool,
-offered in every mode (guest, dashboard and owner). The hub only offers it when `shuttle` is in
+offered to both roles (guest and admin). The hub only offers it when `shuttle` is in
 its `assistant_apps` setting (Settings > Location > Assistant).
 
 | Tool | Params | Answers |
